@@ -1,14 +1,22 @@
 #!/usr/bin/env node
 
-import { readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SHEET_ID =
-  process.env.CATALOG_SHEET_ID ??
-  "1GEyYfnsI1TD4jH0DKnbK6ADzcHdf5AVuCrwY-mgl9hs";
+function requiredEnvironmentVariable(name) {
+  const value = String(process.env[name] ?? "").trim();
+  if (!value) throw new Error(`Falta configurar la variable privada ${name}.`);
+  return value;
+}
+
+const CATALOG_SHEET_ID = requiredEnvironmentVariable("CATALOG_SHEET_ID");
+const STOCK_SHEET_ID = requiredEnvironmentVariable("STOCK_SHEET_ID");
+const FIRESTORE_PROJECT_ID = requiredEnvironmentVariable("FIRESTORE_PROJECT_ID");
 const CHECK_ONLY = process.argv.includes("--check");
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const RAW_IMAGE_BASE = "https://raw.githubusercontent.com/marp1292-cloud/lyu-web/main/img";
+const EXCLUDED_SYSTEM_IDS = new Set(["p1", "p2", "p3"]);
 
 const CATEGORY_CODES = new Map([
   ["hogar y organizacion", "hogar"],
@@ -20,382 +28,319 @@ const CATEGORY_CODES = new Map([
 ]);
 
 const STORES = [
-  {
-    key: "lyu",
-    file: "index.html",
-    sheetName: "IMPORTADORA LYU",
-    unitColumn: 4,
-    wholesaleColumn: 5,
-    boxColumn: 6,
-    badgeMap: {
-      mas_vendido: "mas_vendido",
-      nuevo: "nuevo",
-      oferta: "oferta",
-    },
-  },
-  {
-    key: "qhathu",
-    file: "qhathu/index.html",
-    sheetName: "QHATHU",
-    unitColumn: 8,
-    wholesaleColumn: 9,
-    badgeMap: {
-      mas_vendido: "exclusivo",
-      nuevo: "nuevo",
-      oferta: "destacado",
-    },
-  },
-  {
-    key: "shopix",
-    file: "shopix/index.html",
-    sheetName: "SHOPIX",
-    unitColumn: 12,
-    wholesaleColumn: 13,
-    badgeMap: {
-      mas_vendido: "popular",
-      nuevo: "nuevo",
-      oferta: "oferta",
-    },
-  },
-  {
-    key: "nova",
-    file: "nova/index.html",
-    sheetName: "NOVA MARKET",
-    unitColumn: 16,
-    wholesaleColumn: 17,
-    badgeMap: {
-      mas_vendido: "favorito",
-      nuevo: "nuevo",
-      oferta: "ahorra",
-    },
-  },
+  { key: "lyu", file: "index.html", sheetName: "IMPORTADORA LYU", badgeMap: { mas_vendido: "mas_vendido", nuevo: "nuevo", oferta: "oferta" } },
+  { key: "qhathu", file: "qhathu/index.html", sheetName: "QHATHU", unitColumn: 8, wholesaleColumn: 9, badgeMap: { mas_vendido: "exclusivo", nuevo: "nuevo", oferta: "destacado" } },
+  { key: "shopix", file: "shopix/index.html", sheetName: "SHOPIX", unitColumn: 12, wholesaleColumn: 13, badgeMap: { mas_vendido: "popular", nuevo: "nuevo", oferta: "oferta" } },
+  { key: "nova", file: "nova/index.html", sheetName: "NOVA MARKET", unitColumn: 16, wholesaleColumn: 17, badgeMap: { mas_vendido: "favorito", nuevo: "nuevo", oferta: "ahorra" } },
 ];
 
 function normalize(value) {
-  return String(value ?? "")
-    .normalize("NFD")
-    .replace(/\p{Diacritic}/gu, "")
-    .trim()
-    .toLowerCase();
-}
-
-function isYes(value) {
-  return ["si", "yes", "true", "1"].includes(normalize(value));
+  return String(value ?? "").normalize("NFD").replace(/\p{Diacritic}/gu, "").trim().toLowerCase();
 }
 
 function parseNumber(value) {
-  const text = String(value ?? "").trim().replace(/\s/g, "");
-  if (!text) return null;
-
+  const text = String(value ?? "").trim().replace(/[^0-9,.-]/g, "").replace(/\s/g, "");
+  if (!text || text === "-") return null;
   let normalized = text;
   if (text.includes(",") && text.includes(".")) {
-    normalized =
-      text.lastIndexOf(",") > text.lastIndexOf(".")
-        ? text.replace(/\./g, "").replace(",", ".")
-        : text.replace(/,/g, "");
-  } else if (text.includes(",")) {
-    normalized = text.replace(",", ".");
-  }
-
+    normalized = text.lastIndexOf(",") > text.lastIndexOf(".") ? text.replace(/\./g, "").replace(",", ".") : text.replace(/,/g, "");
+  } else if (text.includes(",")) normalized = text.replace(",", ".");
   const number = Number(normalized);
   return Number.isFinite(number) ? number : null;
 }
 
 function requiredNumber(value, label) {
   const number = parseNumber(value);
-  if (number === null) {
-    throw new Error(`Falta un valor numérico válido en ${label}.`);
-  }
+  if (number === null) throw new Error(`Falta un valor numérico válido en ${label}.`);
   return number;
 }
 
 function parseCsv(text) {
   const rows = [];
-  let row = [];
-  let cell = "";
-  let quoted = false;
-
+  let row = [], cell = "", quoted = false;
   for (let index = 0; index < text.length; index += 1) {
     const character = text[index];
-
     if (quoted) {
-      if (character === '"' && text[index + 1] === '"') {
-        cell += '"';
-        index += 1;
-      } else if (character === '"') {
-        quoted = false;
-      } else {
-        cell += character;
-      }
+      if (character === '"' && text[index + 1] === '"') { cell += '"'; index += 1; }
+      else if (character === '"') quoted = false;
+      else cell += character;
       continue;
     }
-
-    if (character === '"') {
-      quoted = true;
-    } else if (character === ",") {
-      row.push(cell);
-      cell = "";
-    } else if (character === "\n") {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-    } else if (character !== "\r") {
-      cell += character;
-    }
+    if (character === '"') quoted = true;
+    else if (character === ",") { row.push(cell); cell = ""; }
+    else if (character === "\n") { row.push(cell); rows.push(row); row = []; cell = ""; }
+    else if (character !== "\r") cell += character;
   }
-
   if (quoted) throw new Error("El CSV recibido tiene comillas sin cerrar.");
-  if (cell || row.length) {
-    row.push(cell);
-    rows.push(row);
-  }
-
-  return rows.filter((currentRow) =>
-    currentRow.some((currentCell) => String(currentCell).trim() !== ""),
-  );
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter((currentRow) => currentRow.some((currentCell) => String(currentCell).trim() !== ""));
 }
 
-async function fetchSheetCsv(sheetName) {
-  const params = new URLSearchParams({
-    tqx: "out:csv",
-    sheet: sheetName,
-  });
-  const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?${params}`;
-  const response = await fetch(url, {
-    headers: { "user-agent": "catalogos-multitienda-sync/1.0" },
-  });
-
-  if (!response.ok) {
-    throw new Error(
-      `Google Sheets respondió ${response.status} al leer "${sheetName}".`,
-    );
+async function fetchWithRetry(url, label, attempts = 3) {
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const response = await fetch(url, { headers: { "user-agent": "catalogos-multitienda-sync/2.0" } });
+      if (!response.ok) throw new Error(`${label} respondió ${response.status}.`);
+      return response;
+    } catch (error) {
+      lastError = error;
+      if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+    }
   }
+  throw lastError;
+}
 
+async function fetchSheetCsv(sheetId, sheetName) {
+  const params = new URLSearchParams({ tqx: "out:csv", sheet: sheetName });
+  const url = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?${params}`;
+  const response = await fetchWithRetry(url, `Google Sheets/${sheetName}`);
   return parseCsv(await response.text());
+}
+
+function decodeFirestoreValue(value) {
+  if (!value) return null;
+  if ("stringValue" in value) return value.stringValue;
+  if ("integerValue" in value) return Number(value.integerValue);
+  if ("doubleValue" in value) return Number(value.doubleValue);
+  if ("booleanValue" in value) return value.booleanValue;
+  if ("nullValue" in value) return null;
+  if ("arrayValue" in value) return (value.arrayValue.values ?? []).map(decodeFirestoreValue);
+  if ("mapValue" in value) return Object.fromEntries(Object.entries(value.mapValue.fields ?? {}).map(([key, current]) => [key, decodeFirestoreValue(current)]));
+  throw new Error("InventarioPro devolvió un tipo de dato no reconocido.");
+}
+
+async function fetchSystemProducts() {
+  const products = [];
+  let pageToken = "";
+  do {
+    const url = new URL(`https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents/productos`);
+    url.searchParams.set("pageSize", "300");
+    for (const field of ["id", "codigo", "nombre", "cat", "desc", "uniCaja", "precioUni", "precioDoc", "precioCaja", "minDoc", "activo", "inactivo", "estado"]) {
+      url.searchParams.append("mask.fieldPaths", field);
+    }
+    if (pageToken) url.searchParams.set("pageToken", pageToken);
+    const response = await fetchWithRetry(url, "InventarioPro/productos");
+    const payload = await response.json();
+    products.push(...(payload.documents ?? []).map((document) => ({
+      documentId: document.name.split("/").at(-1),
+      ...Object.fromEntries(Object.entries(document.fields ?? {}).map(([key, value]) => [key, decodeFirestoreValue(value)])),
+    })));
+    pageToken = payload.nextPageToken ?? "";
+  } while (pageToken);
+  const realProducts = products.filter((product) => !EXCLUDED_SYSTEM_IDS.has(String(product.id ?? product.documentId)));
+  if (realProducts.length < 100) throw new Error(`InventarioPro devolvió solo ${realProducts.length} productos; se conserva el catálogo anterior.`);
+  return realProducts;
+}
+
+async function fetchSystemPhoto(product) {
+  const documentId = String(product.documentId ?? product.id);
+  const url = new URL(`https://firestore.googleapis.com/v1/projects/${FIRESTORE_PROJECT_ID}/databases/(default)/documents/productos/${encodeURIComponent(documentId)}`);
+  url.searchParams.append("mask.fieldPaths", "fotos");
+  const response = await fetchWithRetry(url, `InventarioPro/foto/${product.id}`);
+  const payload = await response.json();
+  return {
+    ...product,
+    ...Object.fromEntries(Object.entries(payload.fields ?? {}).map(([key, value]) => [key, decodeFirestoreValue(value)])),
+  };
 }
 
 function rowsToObjects(rows) {
   const [headers, ...dataRows] = rows;
   if (!headers) throw new Error("La hoja no contiene encabezados.");
-
-  return dataRows.map((row) =>
-    Object.fromEntries(headers.map((header, index) => [header, row[index] ?? ""])),
-  );
+  return dataRows.map((row) => Object.fromEntries(headers.map((header, index) => [header, row[index] ?? ""])));
 }
 
-function productIndex(productsRows) {
-  const records = rowsToObjects(productsRows);
-  const products = records
-    .filter((record) => isYes(record.ACTIVO) && isYes(record.PUBLICAR))
-    .map((record) => {
-      const id = requiredNumber(record.ID, `Productos/ID (${record.NOMBRE})`);
-      const category = CATEGORY_CODES.get(normalize(record.CATEGORIA));
-      const image = String(record.IMAGEN_LINK ?? "").trim();
+function systemIsActive(product) {
+  const state = normalize(product.estado);
+  return product.activo !== false && product.inactivo !== true && !["inactivo", "eliminado", "eliminada"].includes(state);
+}
 
-      if (!category) {
-        throw new Error(
-          `La categoría "${record.CATEGORIA}" del producto ${id} no está configurada.`,
-        );
-      }
-      if (!String(record.NOMBRE ?? "").trim()) {
-        throw new Error(`El producto ${id} no tiene nombre.`);
-      }
-      if (!image.startsWith("https://")) {
-        throw new Error(`El producto ${id} no tiene un enlace HTTPS de imagen.`);
-      }
+function stockIndex(rows) {
+  const index = new Map();
+  for (const record of rowsToObjects(rows)) {
+    const code = String(record.Codigo ?? "").trim();
+    if (!code || normalize(code) === "total") continue;
+    if (index.has(code)) throw new Error(`El código ${code} está duplicado en INVENTARIO.`);
+    index.set(code, parseNumber(record["Stock Actual"]) ?? 0);
+  }
+  if (index.size < 100) throw new Error(`El Sheets de stock devolvió solo ${index.size} productos; se conserva el catálogo anterior.`);
+  return index;
+}
 
-      return {
-        id,
-        nombre: String(record.NOMBRE).trim(),
-        desc: String(record.DESCRIPCION_CORTA || record.DESCRIPCION || "").trim(),
-        cat: category,
-        sourceBadge: normalize(record.BADGE) || null,
-        // La cantidad por caja es opcional. Cuando falta, LYU publica
-        // únicamente los niveles unidad y mayor; las tiendas minoristas no usan caja.
-        uc: parseNumber(record.UNIDADES_CAJA),
-        img: image,
-      };
+function productIndex(productsRows, systemProducts, stock) {
+  const systemById = new Map(systemProducts.map((product) => [String(product.id ?? product.documentId), product]));
+  const mappedSystemIds = new Set(), hiddenByStock = [], removedOrInactive = [], products = [];
+  for (const record of rowsToObjects(productsRows)) {
+    const id = parseNumber(record.ID);
+    if (id === null) continue;
+    const systemId = String(record.SISTEMA_ID ?? "").trim();
+    const stockCode = String(record.CODIGO_STOCK ?? "").trim();
+    if (!systemId) throw new Error(`El producto ${id} no tiene SISTEMA_ID en Catálogo Maestro.`);
+    if (mappedSystemIds.has(systemId)) throw new Error(`El SISTEMA_ID ${systemId} está duplicado en Catálogo Maestro.`);
+    mappedSystemIds.add(systemId);
+    const system = systemById.get(systemId);
+    if (!system || !systemIsActive(system)) { removedOrInactive.push(id); continue; }
+    if (!stockCode || !stock.has(stockCode)) throw new Error(`El producto ${id} no tiene un CODIGO_STOCK válido.`);
+    const available = stock.get(stockCode);
+    if (available <= 0) { hiddenByStock.push(id); continue; }
+    const category = CATEGORY_CODES.get(normalize(record.CATEGORIA));
+    const image = String(record.IMAGEN_LINK ?? "").trim();
+    if (!category) throw new Error(`La categoría "${record.CATEGORIA}" del producto ${id} no está configurada.`);
+    if (!String(record.NOMBRE ?? "").trim()) throw new Error(`El producto ${id} no tiene nombre.`);
+    if (!image.startsWith("https://")) throw new Error(`El producto ${id} no tiene un enlace HTTPS de imagen.`);
+    products.push({
+      id,
+      nombre: String(record.NOMBRE).trim(),
+      desc: String(record.DESCRIPCION_CORTA || record.DESCRIPCION || "").trim(),
+      cat: category,
+      sourceBadge: normalize(record.BADGE) || null,
+      uc: requiredNumber(system.uniCaja, `InventarioPro/uniCaja (${systemId})`),
+      img: image,
+      system,
+      stock: available,
     });
-
-  if (!products.length) {
-    throw new Error("No hay productos marcados ACTIVO=Sí y PUBLICAR=Sí.");
   }
-
-  const ids = new Set();
-  for (const product of products) {
-    if (ids.has(product.id)) {
-      throw new Error(`El ID ${product.id} está duplicado en Productos.`);
-    }
-    ids.add(product.id);
-  }
-
+  const newSystemProducts = systemProducts.filter((product) => systemIsActive(product) && !mappedSystemIds.has(String(product.id ?? product.documentId)));
+  if (newSystemProducts.length) throw new Error(`InventarioPro contiene productos nuevos aún no incorporados al Catálogo Maestro: ${newSystemProducts.map((product) => `${product.id}:${product.nombre}`).join(" | ")}`);
+  if (!products.length) throw new Error("Ningún producto quedó disponible; se conserva el catálogo anterior.");
+  console.log(`Disponibles: ${products.length}; agotados ocultos: ${hiddenByStock.length}; retirados/inactivos: ${removedOrInactive.length}.`);
   return products.sort((left, right) => left.id - right.id);
 }
 
 function priceIndex(priceRows) {
-  const rows = priceRows.slice(1);
   const prices = new Map();
-
-  for (const row of rows) {
+  for (const row of priceRows.slice(1)) {
     const id = parseNumber(row[0]);
     if (id === null) continue;
     if (prices.has(id)) throw new Error(`El ID ${id} está duplicado en Precios.`);
     prices.set(id, row);
   }
-
   return prices;
 }
 
 function storePhones(storeRows) {
   const [headers, ...rows] = storeRows;
   const whatsappRow = rows.find((row) => normalize(row[0]) === "whatsapp");
-  if (!headers || !whatsappRow) {
-    throw new Error('No se encontró la fila "WhatsApp" en Datos Tiendas.');
-  }
-
-  return Object.fromEntries(
-    headers.slice(1).map((storeName, index) => {
-      const phone = String(whatsappRow[index + 1] ?? "").replace(/\D/g, "");
-      if (!/^591\d{8}$/.test(phone)) {
-        throw new Error(`WhatsApp inválido para ${storeName}: "${phone}".`);
-      }
-      return [storeName, phone];
-    }),
-  );
+  if (!headers || !whatsappRow) throw new Error('No se encontró la fila "WhatsApp" en Datos Tiendas.');
+  return Object.fromEntries(headers.slice(1).map((storeName, index) => {
+    const phone = String(whatsappRow[index + 1] ?? "").replace(/\D/g, "");
+    if (!/^591\d{8}$/.test(phone)) throw new Error(`WhatsApp inválido para ${storeName}: "${phone}".`);
+    return [storeName, phone];
+  }));
 }
 
 function buildStoreProducts(products, prices, store) {
-  return products.map((product) => {
+  const output = [];
+  for (const product of products) {
     const priceRow = prices.get(product.id);
-    if (!priceRow) {
-      throw new Error(`No existe una fila de precios para el producto ${product.id}.`);
+    if (!priceRow) throw new Error(`No existe una fila de precios para el producto ${product.id}.`);
+    let unitPrice, wholesalePrice, boxPrice;
+    if (store.key === "lyu") {
+      unitPrice = requiredNumber(product.system.precioUni, `InventarioPro/precioUni (${product.system.id})`);
+      wholesalePrice = requiredNumber(product.system.precioDoc, `InventarioPro/precioDoc (${product.system.id})`);
+      boxPrice = requiredNumber(product.system.precioCaja, `InventarioPro/precioCaja (${product.system.id})`);
+    } else {
+      unitPrice = parseNumber(priceRow[store.unitColumn]);
+      wholesalePrice = parseNumber(priceRow[store.wholesaleColumn]);
+      if (unitPrice === null || wholesalePrice === null) {
+        console.warn(`AVISO: ${store.key.toUpperCase()} omite el producto ${product.id} porque todavía no tiene precios propios.`);
+        continue;
+      }
     }
-
     const result = {
       id: product.id,
       nombre: product.nombre,
       desc: product.desc,
       cat: product.cat,
-      badge: product.sourceBadge
-        ? (store.badgeMap[product.sourceBadge] ?? "nuevo")
-        : null,
-      pu: requiredNumber(
-        priceRow[store.unitColumn],
-        `Precios/${store.key}/UNIDAD (producto ${product.id})`,
-      ),
-      pm: requiredNumber(
-        priceRow[store.wholesaleColumn],
-        `Precios/${store.key}/MAYOR (producto ${product.id})`,
-      ),
+      badge: product.sourceBadge ? (store.badgeMap[product.sourceBadge] ?? "nuevo") : null,
+      pu: unitPrice,
+      pm: wholesalePrice,
+      uc: product.uc,
+      img: product.img,
     };
+    if (store.key === "lyu") result.pc = boxPrice;
+    if (result.pm > result.pu) console.warn(`AVISO: ${store.key.toUpperCase()} producto ${product.id} tiene MAYOR (${result.pm}) mayor que UNIDAD (${result.pu}).`);
+    output.push(result);
+  }
+  return output;
+}
 
-    if (store.boxColumn !== undefined) {
-      result.pc = requiredNumber(
-        priceRow[store.boxColumn],
-        `Precios/${store.key}/CAJA (producto ${product.id})`,
-      );
+function imageData(product) {
+  const photo = Array.isArray(product.fotos) ? product.fotos.find((value) => String(value).startsWith("data:image/")) : null;
+  if (!photo) return null;
+  const match = String(photo).match(/^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/s);
+  if (!match) return null;
+  const extension = match[1] === "jpeg" ? "jpg" : match[1];
+  const bytes = Buffer.from(match[2], "base64");
+  if (!bytes.length || bytes.length > 8 * 1024 * 1024) throw new Error(`La imagen de ${product.id} tiene un tamaño inválido.`);
+  return { extension, bytes };
+}
+
+async function syncManagedImages(productsRows, systemProducts) {
+  const systemById = new Map(systemProducts.map((product) => [String(product.id), product]));
+  const changed = [];
+  for (const record of rowsToObjects(productsRows)) {
+    const systemId = String(record.SISTEMA_ID ?? "").trim();
+    const filename = String(record.ARCHIVO_IMAGEN ?? "").trim();
+    if (!systemId || !filename.startsWith("system-")) continue;
+    const system = systemById.get(systemId);
+    const data = system ? imageData(await fetchSystemPhoto(system)) : null;
+    if (!data) throw new Error(`El producto ${systemId} no tiene una imagen válida en InventarioPro.`);
+    const expectedFilename = `system-${systemId}.${data.extension}`;
+    if (filename !== expectedFilename) throw new Error(`ARCHIVO_IMAGEN de ${systemId} debe ser ${expectedFilename}, no ${filename}.`);
+    const filePath = path.join(ROOT, "img", filename);
+    let current = null;
+    try { await access(filePath); current = await readFile(filePath); } catch { current = null; }
+    if (!current || !current.equals(data.bytes)) {
+      changed.push(path.relative(ROOT, filePath));
+      if (!CHECK_ONLY) { await mkdir(path.dirname(filePath), { recursive: true }); await writeFile(filePath, data.bytes); }
     }
-
-    if (result.pm > result.pu) {
-      console.warn(
-        `AVISO: ${store.key.toUpperCase()} producto ${product.id} tiene MAYOR (${result.pm}) mayor que UNIDAD (${result.pu}).`,
-      );
-    }
-
-    result.uc = product.uc;
-    result.img = product.img;
-    return result;
-  });
+    const expectedLink = `${RAW_IMAGE_BASE}/${filename}`;
+    if (String(record.IMAGEN_LINK ?? "").trim() !== expectedLink) throw new Error(`IMAGEN_LINK de ${systemId} debe ser ${expectedLink}.`);
+  }
+  return changed;
 }
 
 function replaceOnce(text, pattern, replacement, label) {
   const matches = text.match(new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`));
-  if (!matches || matches.length !== 1) {
-    throw new Error(
-      `${label}: se esperaba 1 coincidencia y se encontraron ${matches?.length ?? 0}.`,
-    );
-  }
+  if (!matches || matches.length !== 1) throw new Error(`${label}: se esperaba 1 coincidencia y se encontraron ${matches?.length ?? 0}.`);
   return text.replace(pattern, replacement);
 }
 
 function updateHtml(html, products, phone, store) {
-  let updated = replaceOnce(
-    html,
-    /const PRODUCTOS = \[[\s\S]*?\];/,
-    `const PRODUCTOS = ${JSON.stringify(products)};`,
-    `${store.file}/PRODUCTOS`,
-  );
-
-  updated = replaceOnce(
-    updated,
-    /<strong>\d+<\/strong>\s*productos disponibles/i,
-    `<strong>${products.length}</strong> productos disponibles`,
-    `${store.file}/contador`,
-  );
-
-  if (store.key === "shopix") {
-    updated = replaceOnce(
-      updated,
-      /<div class="num">\d+\+<\/div>/,
-      `<div class="num">${products.length}+</div>`,
-      `${store.file}/contador destacado`,
-    );
-  }
-
+  let updated = replaceOnce(html, /const PRODUCTOS = \[[\s\S]*?\];/, `const PRODUCTOS = ${JSON.stringify(products)};`, `${store.file}/PRODUCTOS`);
+  updated = replaceOnce(updated, /<strong>\d+<\/strong>\s*productos disponibles/i, `<strong>${products.length}</strong> productos disponibles`, `${store.file}/contador`);
+  if (store.key === "shopix") updated = replaceOnce(updated, /<div class="num">\d+\+<\/div>/, `<div class="num">${products.length}+</div>`, `${store.file}/contador destacado`);
   const currentPhoneMatch = updated.match(/const WHATSAPP = "(\d+)";/);
-  if (!currentPhoneMatch) {
-    throw new Error(`${store.file}: no se encontró const WHATSAPP.`);
-  }
-  updated = updated.split(currentPhoneMatch[1]).join(phone);
-
-  return updated;
+  if (!currentPhoneMatch) throw new Error(`${store.file}: no se encontró const WHATSAPP.`);
+  return updated.split(currentPhoneMatch[1]).join(phone);
 }
 
 async function main() {
-  const [productsRows, priceRows, storeRows] = await Promise.all([
-    fetchSheetCsv("Productos"),
-    fetchSheetCsv("Precios"),
-    fetchSheetCsv("Datos Tiendas"),
+  const [productsRows, priceRows, storeRows, stockRows, systemProducts] = await Promise.all([
+    fetchSheetCsv(CATALOG_SHEET_ID, "Productos"),
+    fetchSheetCsv(CATALOG_SHEET_ID, "Precios"),
+    fetchSheetCsv(CATALOG_SHEET_ID, "Datos Tiendas"),
+    fetchSheetCsv(STOCK_SHEET_ID, "INVENTARIO"),
+    fetchSystemProducts(),
   ]);
-
-  const sourceProducts = productIndex(productsRows);
+  const imageChanges = await syncManagedImages(productsRows, systemProducts);
+  const sourceProducts = productIndex(productsRows, systemProducts, stockIndex(stockRows));
   const prices = priceIndex(priceRows);
   const phones = storePhones(storeRows);
-  const changedFiles = [];
-
+  const changedFiles = [...imageChanges];
   for (const store of STORES) {
     const products = buildStoreProducts(sourceProducts, prices, store);
     const filePath = path.join(ROOT, store.file);
     const currentHtml = await readFile(filePath, "utf8");
-    const updatedHtml = updateHtml(
-      currentHtml,
-      products,
-      phones[store.sheetName],
-      store,
-    );
-
-    if (updatedHtml !== currentHtml) {
-      changedFiles.push(store.file);
-      if (!CHECK_ONLY) await writeFile(filePath, updatedHtml, "utf8");
-    }
-
-    console.log(
-      `${store.key.toUpperCase()}: ${products.length} productos, WhatsApp ${phones[store.sheetName]}`,
-    );
+    const updatedHtml = updateHtml(currentHtml, products, phones[store.sheetName], store);
+    if (updatedHtml !== currentHtml) { changedFiles.push(store.file); if (!CHECK_ONLY) await writeFile(filePath, updatedHtml, "utf8"); }
+    console.log(`${store.key.toUpperCase()}: ${products.length} productos, WhatsApp ${phones[store.sheetName]}`);
   }
-
-  if (CHECK_ONLY && changedFiles.length) {
-    console.error(`Desactualizados: ${changedFiles.join(", ")}`);
-    process.exitCode = 2;
-  } else if (changedFiles.length) {
-    console.log(`Actualizados: ${changedFiles.join(", ")}`);
-  } else {
-    console.log("Los cuatro catálogos ya estaban actualizados.");
-  }
+  if (CHECK_ONLY && changedFiles.length) { console.error(`Desactualizados: ${changedFiles.join(", ")}`); process.exitCode = 2; }
+  else if (changedFiles.length) console.log(`Actualizados: ${changedFiles.join(", ")}`);
+  else console.log("Los cuatro catálogos ya estaban actualizados.");
 }
 
-main().catch((error) => {
-  console.error(error.stack ?? error.message);
-  process.exitCode = 1;
-});
+main().catch((error) => { console.error(error.stack ?? error.message); process.exitCode = 1; });
