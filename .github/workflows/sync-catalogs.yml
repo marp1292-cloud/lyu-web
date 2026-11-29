@@ -25,7 +25,11 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Leer Google Sheets y actualizar catálogos
+      - name: Leer InventarioPro y Google Sheets
+        env:
+          CATALOG_SHEET_ID: ${{ secrets.CATALOG_SHEET_ID }}
+          STOCK_SHEET_ID: ${{ secrets.STOCK_SHEET_ID }}
+          FIRESTORE_PROJECT_ID: ${{ secrets.FIRESTORE_PROJECT_ID }}
         run: node scripts/sync-catalogs.mjs
 
       - name: Validar archivos
@@ -41,6 +45,6 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add index.html qhathu/index.html shopix/index.html nova/index.html
-          git commit -m "Actualizar catálogos desde Google Sheets"
+          git add index.html qhathu/index.html shopix/index.html nova/index.html img/
+          git commit -m "Actualizar catálogos desde InventarioPro y stock"
           git push
