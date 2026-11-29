@@ -3,6 +3,13 @@
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  choosePriceReference,
+  chooseStockRecord,
+  inferCatalogCategory,
+  keywordsFromName,
+  parsePrice,
+} from "./catalog-pricing.mjs";
 
 function requiredEnvironmentVariable(name) {
   const value = String(process.env[name] ?? "").trim();
@@ -13,6 +20,8 @@ function requiredEnvironmentVariable(name) {
 const CATALOG_SHEET_ID = requiredEnvironmentVariable("CATALOG_SHEET_ID");
 const STOCK_SHEET_ID = requiredEnvironmentVariable("STOCK_SHEET_ID");
 const FIRESTORE_PROJECT_ID = requiredEnvironmentVariable("FIRESTORE_PROJECT_ID");
+const CATALOG_SYNC_URL = String(process.env.CATALOG_SYNC_URL ?? "").trim();
+const CATALOG_SYNC_TOKEN = String(process.env.CATALOG_SYNC_TOKEN ?? "").trim();
 const CHECK_ONLY = process.argv.includes("--check");
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RAW_IMAGE_BASE = "https://raw.githubusercontent.com/marp1292-cloud/lyu-web/main/img";
@@ -39,14 +48,7 @@ function normalize(value) {
 }
 
 function parseNumber(value) {
-  const text = String(value ?? "").trim().replace(/[^0-9,.-]/g, "").replace(/\s/g, "");
-  if (!text || text === "-") return null;
-  let normalized = text;
-  if (text.includes(",") && text.includes(".")) {
-    normalized = text.lastIndexOf(",") > text.lastIndexOf(".") ? text.replace(/\./g, "").replace(",", ".") : text.replace(/,/g, "");
-  } else if (text.includes(",")) normalized = text.replace(",", ".");
-  const number = Number(normalized);
-  return Number.isFinite(number) ? number : null;
+  return parsePrice(value);
 }
 
 function requiredNumber(value, label) {
@@ -92,7 +94,7 @@ async function fetchWithRetry(url, label, attempts = 3) {
 }
 
 async function fetchSheetCsv(sheetId, sheetName) {
-  const params = new URLSearchParams({ tqx: "out:csv", sheet: sheetName });
+  const params = new URLSearchParams({ tqx: "out:csv", sheet: sheetName, _ts: String(Date.now()) });
   const url = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?${params}`;
   const response = await fetchWithRetry(url, `Google Sheets/${sheetName}`);
   return parseCsv(await response.text());
@@ -166,6 +168,142 @@ function stockIndex(rows) {
   }
   if (index.size < 100) throw new Error(`El Sheets de stock devolvió solo ${index.size} productos; se conserva el catálogo anterior.`);
   return index;
+}
+
+function stockCatalogRecords(rows) {
+  return rowsToObjects(rows).map((record) => ({
+    code: String(record.Codigo ?? "").trim(),
+    name: String(record.Producto ?? "").trim(),
+    category: String(record.Categoria ?? "").trim(),
+    lyuUnit: parseNumber(record["Precio Unidad"]),
+    lyuWholesale: parseNumber(record["Precio Docena (4+u)"]),
+    lyuBox: parseNumber(record["Precio Caja"]),
+  })).filter((record) => record.code && record.name);
+}
+
+function priceReferenceRecords(priceRows) {
+  return priceRows.slice(2).map((row) => ({
+    id: parseNumber(row[0]),
+    name: String(row[1] ?? "").trim(),
+    category: String(row[2] ?? "").trim(),
+    lyuUnit: parseNumber(row[4]),
+    lyuWholesale: parseNumber(row[5]),
+    lyuBox: parseNumber(row[6]),
+    qhathuUnit: parseNumber(row[8]),
+    qhathuWholesale: parseNumber(row[9]),
+    shopixUnit: parseNumber(row[12]),
+    shopixWholesale: parseNumber(row[13]),
+    novaUnit: parseNumber(row[16]),
+    novaWholesale: parseNumber(row[17]),
+    note: String(row[25] ?? "").trim(),
+  })).filter((record) => record.id !== null && record.name);
+}
+
+async function postCatalogProducts(products) {
+  if (!CATALOG_SYNC_URL || !CATALOG_SYNC_TOKEN) {
+    throw new Error("Hay productos nuevos, pero faltan los secretos CATALOG_SYNC_URL y CATALOG_SYNC_TOKEN.");
+  }
+  if (!CATALOG_SYNC_URL.startsWith("https://script.google.com/")) {
+    throw new Error("CATALOG_SYNC_URL no es una dirección segura de Google Apps Script.");
+  }
+  let lastError;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const response = await fetch(CATALOG_SYNC_URL, {
+        method: "POST",
+        redirect: "follow",
+        headers: { "content-type": "text/plain;charset=UTF-8", "user-agent": "catalogos-multitienda-sync/3.0" },
+        body: JSON.stringify({ action: "upsertNewProducts", token: CATALOG_SYNC_TOKEN, products }),
+      });
+      if (!response.ok) throw new Error(`El escritor del Catálogo Maestro respondió ${response.status}.`);
+      const result = await response.json();
+      if (!result.ok) throw new Error(`El escritor del Catálogo Maestro rechazó la actualización: ${result.error ?? "error desconocido"}.`);
+      return result;
+    } catch (error) {
+      lastError = error;
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 1500));
+    }
+  }
+  throw lastError;
+}
+
+async function prepareNewProducts(productsRows, priceRows, stockProductRows, stock, systemProducts) {
+  const existing = rowsToObjects(productsRows);
+  const mappedSystemIds = new Set(existing.map((record) => String(record.SISTEMA_ID ?? "").trim()).filter(Boolean));
+  const usedStockCodes = new Set(existing.map((record) => String(record.CODIGO_STOCK ?? "").trim()).filter(Boolean));
+  const newSystemProducts = systemProducts.filter((product) => systemIsActive(product) && !mappedSystemIds.has(String(product.id ?? product.documentId)));
+  if (!newSystemProducts.length) return { payloads: [], photoCache: new Map() };
+  if (CHECK_ONLY) throw new Error(`InventarioPro contiene productos nuevos: ${newSystemProducts.map((product) => product.nombre).join(" | ")}`);
+
+  const availableStockRecords = stockCatalogRecords(stockProductRows).filter((record) => !usedStockCodes.has(record.code));
+  const references = priceReferenceRecords(priceRows);
+  const payloads = [], photoCache = new Map();
+  for (const system of newSystemProducts.sort((left, right) => String(left.id).localeCompare(String(right.id), "es"))) {
+    const systemId = String(system.id ?? system.documentId);
+    const matchingProduct = {
+      name: String(system.nombre ?? "").trim(),
+      lyuUnit: requiredNumber(system.precioUni, `InventarioPro/precioUni (${systemId})`),
+      lyuWholesale: requiredNumber(system.precioDoc, `InventarioPro/precioDoc (${systemId})`),
+      lyuBox: requiredNumber(system.precioCaja, `InventarioPro/precioCaja (${systemId})`),
+    };
+    if (!matchingProduct.name) throw new Error(`El producto nuevo ${systemId} no tiene nombre.`);
+    const stockMatch = chooseStockRecord(matchingProduct, availableStockRecords);
+    const stockRecord = stockMatch.candidate;
+    usedStockCodes.add(stockRecord.code);
+    availableStockRecords.splice(availableStockRecords.indexOf(stockRecord), 1);
+    if (!stock.has(stockRecord.code)) throw new Error(`El código ${stockRecord.code} de ${matchingProduct.name} no aparece en INVENTARIO.`);
+
+    const category = inferCatalogCategory(stockRecord.category, matchingProduct.name);
+    const referenceMatch = choosePriceReference({ ...matchingProduct, category }, references);
+    const reference = referenceMatch.candidate;
+    const photographed = await fetchSystemPhoto(system);
+    const photo = imageData(photographed);
+    if (!photo) throw new Error(`El producto nuevo ${matchingProduct.name} no tiene una imagen válida en InventarioPro.`);
+    photoCache.set(systemId, photo);
+    const imageFilename = `system-${systemId}.${photo.extension}`;
+    const description = String(system.desc ?? "").trim() || `${matchingProduct.name}.`;
+    payloads.push({
+      systemId,
+      systemCode: String(system.codigo ?? "").trim(),
+      stockCode: stockRecord.code,
+      stock: stock.get(stockRecord.code),
+      name: matchingProduct.name,
+      category,
+      description,
+      shortDescription: description,
+      keywords: keywordsFromName(matchingProduct.name),
+      lyuUnit: matchingProduct.lyuUnit,
+      lyuWholesale: matchingProduct.lyuWholesale,
+      lyuBox: matchingProduct.lyuBox,
+      minWholesale: requiredNumber(system.minDoc, `InventarioPro/minDoc (${systemId})`),
+      unitsPerBox: requiredNumber(system.uniCaja, `InventarioPro/uniCaja (${systemId})`),
+      qhathuUnit: reference.qhathuUnit,
+      qhathuWholesale: reference.qhathuWholesale,
+      shopixUnit: reference.shopixUnit,
+      shopixWholesale: reference.shopixWholesale,
+      novaUnit: reference.novaUnit,
+      novaWholesale: reference.novaWholesale,
+      referenceId: reference.id,
+      imageFilename,
+      imageLink: `${RAW_IMAGE_BASE}/${imageFilename}`,
+      note: `Basado automáticamente en ID ${reference.id} (${reference.name}), por ${referenceMatch.reason}; QHATHU, SHOPIX y NOVA no venden por caja`,
+    });
+    console.log(`NUEVO: ${matchingProduct.name} → stock ${stockRecord.code}; precios de referencia ID ${reference.id} (${reference.name}).`);
+  }
+  return { payloads, photoCache };
+}
+
+async function waitForCatalogRows(systemIds) {
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    const [productsRows, priceRows] = await Promise.all([
+      fetchSheetCsv(CATALOG_SHEET_ID, "Productos"),
+      fetchSheetCsv(CATALOG_SHEET_ID, "Precios"),
+    ]);
+    const present = new Set(rowsToObjects(productsRows).map((record) => String(record.SISTEMA_ID ?? "").trim()));
+    if (systemIds.every((systemId) => present.has(systemId))) return { productsRows, priceRows };
+    await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+  }
+  throw new Error("El Catálogo Maestro no reflejó a tiempo los productos nuevos; se conserva la publicación anterior.");
 }
 
 function productIndex(productsRows, systemProducts, stock) {
@@ -277,7 +415,7 @@ function imageData(product) {
   return { extension, bytes };
 }
 
-async function syncManagedImages(productsRows, systemProducts) {
+async function syncManagedImages(productsRows, systemProducts, photoCache = new Map()) {
   const systemById = new Map(systemProducts.map((product) => [String(product.id), product]));
   const changed = [];
   for (const record of rowsToObjects(productsRows)) {
@@ -285,7 +423,7 @@ async function syncManagedImages(productsRows, systemProducts) {
     const filename = String(record.ARCHIVO_IMAGEN ?? "").trim();
     if (!systemId || !filename.startsWith("system-")) continue;
     const system = systemById.get(systemId);
-    const data = system ? imageData(await fetchSystemPhoto(system)) : null;
+    const data = photoCache.get(systemId) ?? (system ? imageData(await fetchSystemPhoto(system)) : null);
     if (!data) throw new Error(`El producto ${systemId} no tiene una imagen válida en InventarioPro.`);
     const expectedFilename = `system-${systemId}.${data.extension}`;
     if (filename !== expectedFilename) throw new Error(`ARCHIVO_IMAGEN de ${systemId} debe ser ${expectedFilename}, no ${filename}.`);
@@ -318,15 +456,23 @@ function updateHtml(html, products, phone, store) {
 }
 
 async function main() {
-  const [productsRows, priceRows, storeRows, stockRows, systemProducts] = await Promise.all([
+  let [productsRows, priceRows, storeRows, stockRows, stockProductRows, systemProducts] = await Promise.all([
     fetchSheetCsv(CATALOG_SHEET_ID, "Productos"),
     fetchSheetCsv(CATALOG_SHEET_ID, "Precios"),
     fetchSheetCsv(CATALOG_SHEET_ID, "Datos Tiendas"),
     fetchSheetCsv(STOCK_SHEET_ID, "INVENTARIO"),
+    fetchSheetCsv(STOCK_SHEET_ID, "PRODUCTOS"),
     fetchSystemProducts(),
   ]);
-  const imageChanges = await syncManagedImages(productsRows, systemProducts);
-  const sourceProducts = productIndex(productsRows, systemProducts, stockIndex(stockRows));
+  const stock = stockIndex(stockRows);
+  const prepared = await prepareNewProducts(productsRows, priceRows, stockProductRows, stock, systemProducts);
+  if (prepared.payloads.length) {
+    const result = await postCatalogProducts(prepared.payloads);
+    console.log(`Catálogo Maestro: ${result.created.length} productos creados; ${result.skipped.length} ya existían.`);
+    ({ productsRows, priceRows } = await waitForCatalogRows(prepared.payloads.map((product) => product.systemId)));
+  }
+  const imageChanges = await syncManagedImages(productsRows, systemProducts, prepared.photoCache);
+  const sourceProducts = productIndex(productsRows, systemProducts, stock);
   const prices = priceIndex(priceRows);
   const phones = storePhones(storeRows);
   const changedFiles = [...imageChanges];

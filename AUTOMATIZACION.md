@@ -16,22 +16,28 @@ La sincronización usa tres fuentes con responsabilidades separadas:
 2. Un producto se publica únicamente si existe y está activo en InventarioPro,
    tiene una relación `SISTEMA_ID`/`CODIGO_STOCK` y su stock es mayor que cero.
 3. LYU toma siempre `precioUni`, `precioDoc` y `precioCaja` directamente de
-   InventarioPro. QHATHU, SHOPIX y NOVA conservan sus precios propios del
-   Catálogo Maestro; si un producto nuevo aún no tiene esos precios, se omite
-   solamente en esa tienda.
+   InventarioPro. Cuando aparece un producto nuevo, la automatización busca en
+   el Catálogo Maestro un producto de precio LYU igual o cercano. Favorece el
+   mismo tipo de producto y la misma categoría, copia de esa referencia los
+   precios de unidad y mayor de QHATHU, SHOPIX y NOVA, y anota el ID de la
+   referencia usada en la columna `NOTA` de `Precios`.
 4. Las imágenes nuevas se guardan en `img/system-<SISTEMA_ID>.<extension>` a
    partir de la fotografía registrada en InventarioPro.
-5. Actualiza los cuatro catálogos y guarda el cambio en GitHub.
-6. Netlify vuelve a publicar cada sitio conectado al repositorio.
+5. Si el producto es nuevo, crea automáticamente sus filas en `Productos` y
+   `Precios` del Catálogo Maestro antes de publicar.
+6. Actualiza los cuatro catálogos y guarda el cambio en GitHub.
+7. Netlify vuelve a publicar cada sitio conectado al repositorio.
 
-Los identificadores de las tres fuentes se guardan como secretos privados de
-GitHub Actions (`CATALOG_SHEET_ID`, `STOCK_SHEET_ID` y
-`FIRESTORE_PROJECT_ID`); no se publican dentro del código del repositorio.
+Los identificadores de las tres fuentes y las credenciales del escritor del
+Catálogo Maestro se guardan como secretos privados de GitHub Actions
+(`CATALOG_SHEET_ID`, `STOCK_SHEET_ID`, `FIRESTORE_PROJECT_ID`,
+`CATALOG_SYNC_URL` y `CATALOG_SYNC_TOKEN`); no se publican dentro del código
+del repositorio.
 
-Si una fuente devuelve una lista incompleta, falta una relación, falta la
-imagen de un producto nuevo o aparece un producto nuevo todavía no incorporado
-al Catálogo Maestro, la automatización se detiene y conserva la última versión
-correcta.
+Si una fuente devuelve una lista incompleta, no se puede relacionar con
+seguridad el producto de la hoja de stock, falta la imagen o no existe una
+referencia con precios completos, la automatización se detiene y conserva la
+última versión correcta.
 
 ## Archivos generados
 
@@ -47,14 +53,15 @@ de catálogo se hacen en Google Sheets.
 
 Para publicar un producto nuevo se necesita:
 
-- un ID único;
-- nombre, categoría y descripción corta;
-- un enlace HTTPS público a la imagen;
+- nombre y categoría en el sistema/hoja de productos;
 - precios de unidad, mayor y caja de LYU en InventarioPro;
-- precios propios de QHATHU, SHOPIX y NOVA solamente cuando también se quiera
-  publicar el producto en esas tiendas;
-- `SISTEMA_ID` y `CODIGO_STOCK` inequívocos;
+- una relación inequívoca con el producto de la hoja de stock;
 - una fotografía real registrada en InventarioPro.
+
+La automatización asigna el siguiente ID y SKU, crea los enlaces de imagen,
+completa `SISTEMA_ID`/`CODIGO_STOCK` y hereda los precios de las otras tiendas
+de la mejor referencia disponible. No modifica los precios de productos que ya
+existen en el Catálogo Maestro.
 
 Si falta un dato obligatorio, la automatización se detiene y conserva la última
 versión correcta de los catálogos.

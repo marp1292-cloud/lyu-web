@@ -30,10 +30,14 @@ jobs:
           CATALOG_SHEET_ID: ${{ secrets.CATALOG_SHEET_ID }}
           STOCK_SHEET_ID: ${{ secrets.STOCK_SHEET_ID }}
           FIRESTORE_PROJECT_ID: ${{ secrets.FIRESTORE_PROJECT_ID }}
+          CATALOG_SYNC_URL: ${{ secrets.CATALOG_SYNC_URL }}
+          CATALOG_SYNC_TOKEN: ${{ secrets.CATALOG_SYNC_TOKEN }}
         run: node scripts/sync-catalogs.mjs
 
       - name: Validar archivos
-        run: git diff --check
+        run: |
+          node scripts/test-catalog-pricing.mjs
+          git diff --check
 
       - name: Guardar cambios
         shell: bash
